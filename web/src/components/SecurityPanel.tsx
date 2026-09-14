@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   ShieldOff,
 } from "lucide-react";
-import { api, type TotpEnrolment, type TotpStatus } from "../api";
+import { api, type SessionList, type TotpEnrolment, type TotpStatus } from "../api";
 import { useI18n } from "../i18n";
 import { useApp } from "../store";
 
@@ -67,6 +67,118 @@ function QrSvg({ text, className }: { text: string; className?: string }) {
       <rect x={-QUIET} y={-QUIET} width={path.span} height={path.span} fill="#fff" />
       <path d={path.d} fill="#000" />
     </svg>
+  );
+}
+
+// Every browser signed in to this server. A sign-in lasts a fixed number of
+// days however it is used, so this list — not an idle timer — is what stands
+// between a lost phone and the downloader: find the row, sign it out.
+function SessionsList({ onChange }: { onChange: () => void }) {
+  const { t } = useI18n();
+  const { toast } = useApp();
+  const [data, setData] = useState<SessionList | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const load = () =>
+    api
+      .sessions()
+      .then(setData)
+      .catch(() => setData(null));
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  if (!data) return null;
+
+  const ago = (iso: string) => {
+    const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+    if (min < 1) return t("a moment ago");
+    if (min < 90) return t("{n} min ago", { n: min });
+    if (min < 48 * 60) return t("{n} h ago", { n: Math.round(min / 60) });
+    return t("{n} d ago", { n: Math.round(min / 1440) });
+  };
+  const daysLeft = (iso: string) =>
+    Math.max(0, Math.ceil((Date.parse(iso) - Date.now()) / 86400000));
+
+  const act = async (key: string, run: () => Promise<string>) => {
+    setBusy(key);
+    try {
+      toast(await run(), "success");
+    } catch (e: any) {
+      toast(e.message || t("Could not sign out"), "error");
+    } finally {
+      setBusy(null);
+      load();
+      onChange();
+    }
+  };
+
+  const others = data.sessions.filter((s) => !s.current).length;
+
+  return (
+    <div className="mb-4">
+      <h3 className="mb-1 text-xs font-semibold text-slate-300">{t("Signed-in browsers")}</h3>
+      <p className="mb-2 text-xs text-slate-500">
+        {t("A sign-in lasts {n} days, however often it is used.", { n: data.ttlDays })}
+      </p>
+      <ul className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.08]">
+        {data.sessions.map((s) => (
+          <li key={s.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm text-slate-200">{s.agent}</div>
+              <div className="break-words text-xs text-slate-500">
+                {[
+                  s.ip,
+                  t("signed in {when}", { when: ago(s.created) }),
+                  s.current ? t("in use now") : t("last used {when}", { when: ago(s.lastSeen) }),
+                  t("ends in {n} d", { n: daysLeft(s.expires) }),
+                ].join(" · ")}
+              </div>
+            </div>
+            {s.current ? (
+              <span className="chip border-emerald-500/25 bg-emerald-500/10 text-emerald-300">
+                {t("This browser")}
+              </span>
+            ) : (
+              <button
+                className="btn-ghost px-3 py-1.5 text-xs"
+                disabled={busy !== null}
+                onClick={() =>
+                  act(s.id, async () => {
+                    await api.revokeSession(s.id);
+                    return t("{agent} is signed out", { agent: s.agent });
+                  })
+                }
+              >
+                {busy === s.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogOut className="h-3.5 w-3.5" />}
+                {t("Sign out")}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {others > 0 && (
+        <button
+          className="btn-ghost mt-2 text-sm"
+          disabled={busy !== null}
+          onClick={() =>
+            act("others", async () => {
+              const r = await api.revokeOtherSessions();
+              return t("Browsers signed out: {n}", { n: r.revoked });
+            })
+          }
+        >
+          {busy === "others" ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />}
+          {t("Sign out everywhere else")}
+        </button>
+      )}
+      {!data.persisted && (
+        <p className="mt-2 text-xs text-slate-500">
+          {t("Kept in memory only — a restart signs everyone out.")}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -178,6 +290,8 @@ export function SecurityPanel() {
           <LogOut className="h-3.5 w-3.5" /> {t("Sign out")}
         </button>
       </div>
+
+      <SessionsList onChange={load} />
 
       {status.broken && (
         <p className="mb-4 rounded-xl border border-ember-500/25 bg-ember-500/[0.07] px-4 py-3 text-xs text-ember-400">

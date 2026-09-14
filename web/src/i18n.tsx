@@ -44,8 +44,7 @@ const RU: Record<string, string> = {
     "Этот загрузчик доступен из интернета. Войдите, чтобы продолжить.",
   "Your session ended. Sign in again — this page is still here.":
     "Сессия закончилась. Войдите снова — страница никуда не делась.",
-  "Sessions live on the server and end when it restarts.":
-    "Сессии живут на сервере и заканчиваются при его перезапуске.",
+  "A sign-in lasts 30 days on this device.": "Вход на этом устройстве действует 30 дней.",
   Security: "Безопасность",
   "This server's own login, signed in as {user}.":
     "Собственный вход этого сервера, вы вошли как {user}.",
@@ -54,6 +53,24 @@ const RU: Record<string, string> = {
   "Two-factor secret unreadable": "Секрет 2FA не читается",
   "{n} active sessions": "активных сессий: {n}",
   "Sign out": "Выйти",
+  "Signed-in browsers": "Где выполнен вход",
+  "A sign-in lasts {n} days, however often it is used.":
+    "Вход действует {n} дней, как бы часто им ни пользовались.",
+  "This browser": "Этот браузер",
+  "in use now": "используется сейчас",
+  "signed in {when}": "вход {when}",
+  "last used {when}": "последний раз {when}",
+  "ends in {n} d": "истекает через {n} дн.",
+  "a moment ago": "только что",
+  "{n} min ago": "{n} мин назад",
+  "{n} h ago": "{n} ч назад",
+  "{n} d ago": "{n} дн. назад",
+  "Sign out everywhere else": "Выйти на всех остальных",
+  "{agent} is signed out": "{agent}: выход выполнен",
+  "Browsers signed out: {n}": "Разлогинено браузеров: {n}",
+  "Could not sign out": "Не удалось выйти",
+  "Kept in memory only — a restart signs everyone out.":
+    "Хранится только в памяти — перезапуск разлогинит всех.",
   "Logins are refused until this is fixed — running with one factor when two were configured is the failure nobody notices. Delete {file} on the server to turn two-factor off.":
     "Вход запрещён, пока это не исправлено: работать с одним фактором там, где настроено два, — отказ, которого никто не замечает. Удалите {file} на сервере, чтобы отключить 2FA.",
   "Two-factor is set through KINOPUB_AUTH_TOTP_SECRET on the server. Change it there — this page cannot edit the environment.":

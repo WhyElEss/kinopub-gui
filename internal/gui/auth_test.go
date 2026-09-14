@@ -216,7 +216,7 @@ func TestLoginRateLimitsGloballyAcrossForgedAddresses(t *testing.T) {
 	}
 }
 
-func TestSessionExpiresOnIdleAndOnAge(t *testing.T) {
+func TestSessionLastsItsLifetimeHoweverItIsUsed(t *testing.T) {
 	g := newTestGate(t, nil)
 	now := time.Now()
 	g.now = func() time.Time { return now }
@@ -228,18 +228,15 @@ func TestSessionExpiresOnIdleAndOnAge(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/state", nil)
 	r.AddCookie(&http.Cookie{Name: authCookieName, Value: token})
 
-	// Used daily, it never trips the idle limit — which is the whole point of a
-	// week: a phone that opens the app most days stays signed in.
-	for i := 0; i < 25; i++ {
-		now = now.Add(24 * time.Hour)
-		if !g.validSession(r) {
-			t.Fatalf("a session in daily use expired after %d days", i+1)
-		}
+	// Left alone for most of a month — a phone not opened over a holiday — it
+	// is still signed in. There is no idle limit to trip.
+	now = now.Add(sessionTTL - time.Hour)
+	if !g.validSession(r) {
+		t.Error("an untouched session ended before its lifetime")
 	}
-	// Left alone, it does not.
-	now = now.Add(sessionIdle + time.Minute)
+	now = now.Add(2 * time.Hour)
 	if g.validSession(r) {
-		t.Error("an idle session survived past the idle limit")
+		t.Error("a session outlived its lifetime")
 	}
 
 	// And even in constant use it stops at the absolute lifetime.

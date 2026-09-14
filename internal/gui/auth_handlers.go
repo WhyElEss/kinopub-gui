@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -139,8 +140,15 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 	s.auth.mu.Lock()
 	s.auth.pendingSecret = ""
 	s.auth.mu.Unlock()
+	// Every other session got in on the password alone. This browser just
+	// proved a code, so it stays; the rest go.
+	revoked := s.auth.revokeOthers(r)
+	if revoked > 0 {
+		log.Printf("auth: two-factor enabled, %d other session(s) signed out", revoked)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "note": "Two-factor is on. It applies to the next sign-in.",
+		"revoked": revoked,
 	})
 }
 

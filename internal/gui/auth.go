@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,8 +36,13 @@ import (
 //     matter next to a download;
 //   - sessions live server-side and the cookie carries nothing but a random
 //     token, so there is no signature to forge and no payload to tamper with.
-//     A restart signs everyone out, which is the right trade for a service that
-//     restarts rarely;
+//     They are kept in memory by the SHA-256 of that token and, on a server,
+//     on disk the same way (auth_sessions.go), so a redeploy no longer signs
+//     everyone out and a copy of the file is not a copy of the cookies;
+//   - a session lasts 30 days from sign-in however it is used, and is bound
+//     to the password hash (and an environment second factor) it was created
+//     under — change either and every session is void. The Security panel
+//     lists them and can end any;
 //   - failed logins are rate limited per client *and* globally. The per-client
 //     limit is the useful one behind the tunnel, where Cloudflare gives a real
 //     address; the global one is what still holds if someone reaches the port
@@ -169,13 +175,15 @@ func VerifyPassword(password, stored string) bool {
 // The gate
 // ---------------------------------------------------------------------------
 
-// Session lifetimes. Much longer than the feedgen admin page's 12 h / 1 h, and
-// on purpose: that page is opened to change a setting and closed again, while
-// this one is a phone's home screen shortcut for browsing a catalogue and
-// watching a film. An hour of idle would mean signing in almost every time.
+// Session lifetime: 30 days from sign-in, ABSOLUTE — use does not extend it,
+// and there is no idle limit. The same rule as the feedgen admin page since
+// 2026-09-14, where an hour of idle had meant a password and a code on every
+// visit. The week of idle this used to allow still signed out a phone that
+// went unopened over a holiday, while a stolen cookie in daily use lived the
+// full month either way — so the idle limit cost the owner and never the
+// thief. Bounding the lifetime and listing the sessions is what protects.
 const (
 	sessionTTL     = 30 * 24 * time.Hour
-	sessionIdle    = 7 * 24 * time.Hour
 	failureWindow  = 15 * time.Minute
 	maxFailPerIP   = 5
 	maxFailGlobal  = 20
@@ -184,9 +192,13 @@ const (
 )
 
 type authSession struct {
-	created  time.Time
-	lastSeen time.Time
-	ip       string
+	Created  time.Time `json:"created"`
+	LastSeen time.Time `json:"lastSeen"`
+	IP       string    `json:"ip"`
+	// A name a person recognises ("Safari on iPhone"), not the raw User-Agent.
+	Agent string `json:"agent"`
+	// Fingerprint of the credentials this session was created under.
+	Binding string `json:"binding"`
 }
 
 type failureCount struct {
@@ -205,8 +217,14 @@ type authGate struct {
 	// factor from the UI must take effect without a restart.
 	totp func() totpConfig
 
-	mu           sync.Mutex
-	sessions     map[string]*authSession
+	mu sync.Mutex
+	// Keyed by sha256(token), hex. The token itself exists only in the browser.
+	sessions map[string]*authSession
+	binding  string
+	// Where sessions survive a restart; "" keeps them in memory only, which is
+	// what tests and a desktop install get. See auth_sessions.go.
+	storePath    string
+	persistedAt  map[string]time.Time
 	failuresByIP map[string]*failureCount
 	globalFail   failureCount
 	// The last TOTP step accepted. A code is good once — see verifyTOTP.
@@ -232,6 +250,8 @@ func newAuthGate(passwordHash, user string, totp func() totpConfig) *authGate {
 		user:         user,
 		totp:         totp,
 		sessions:     map[string]*authSession{},
+		binding:      sessionBinding(passwordHash, os.Getenv("KINOPUB_AUTH_TOTP_SECRET")),
+		persistedAt:  map[string]time.Time{},
 		failuresByIP: map[string]*failureCount{},
 		now:          time.Now,
 	}
@@ -250,10 +270,15 @@ func (g *authGate) clock() time.Time {
 
 // sweep drops expired sessions and stale failure counters. Called under mu.
 func (g *authGate) sweep(now time.Time) {
-	for token, s := range g.sessions {
-		if now.Sub(s.created) > sessionTTL || now.Sub(s.lastSeen) > sessionIdle {
-			delete(g.sessions, token)
+	changed := false
+	for key, s := range g.sessions {
+		if g.expired(s, now) {
+			delete(g.sessions, key)
+			changed = true
 		}
+	}
+	if changed {
+		g.persistLocked()
 	}
 	for ip, f := range g.failuresByIP {
 		if now.Sub(f.first) > failureWindow {
@@ -307,32 +332,39 @@ func (g *authGate) sessionCount() int {
 	return len(g.sessions)
 }
 
-// validSession reports whether the request carries a live session, refreshing
-// its idle deadline when it does.
+// validSession reports whether the request carries a live session, noting when
+// it was last used. Use is recorded, never rewarded: the lifetime runs from
+// sign-in whatever happens after.
 func (g *authGate) validSession(r *http.Request) bool {
-	c, err := r.Cookie(authCookieName)
-	if err != nil || c.Value == "" {
+	key := sessionKeyOf(r)
+	if key == "" {
 		return false
 	}
 	now := g.clock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.sweep(now)
-	s, ok := g.sessions[c.Value]
+	s, ok := g.sessions[key]
 	if !ok {
 		return false
 	}
-	s.lastSeen = now
+	s.LastSeen = now
+	if now.Sub(g.persistedAt[key]) > persistLastSeenEvery {
+		g.persistLocked()
+	}
 	return true
 }
 
 func (g *authGate) dropSession(r *http.Request) {
-	c, err := r.Cookie(authCookieName)
-	if err != nil || c.Value == "" {
+	key := sessionKeyOf(r)
+	if key == "" {
 		return
 	}
 	g.mu.Lock()
-	delete(g.sessions, c.Value)
+	if _, ok := g.sessions[key]; ok {
+		delete(g.sessions, key)
+		g.persistLocked()
+	}
 	g.mu.Unlock()
 }
 
@@ -480,7 +512,14 @@ func (g *authGate) login(r *http.Request, user, password, code string) (string, 
 
 	g.mu.Lock()
 	delete(g.failuresByIP, ip)
-	g.sessions[token] = &authSession{created: now, lastSeen: now, ip: ip}
+	g.sessions[hashToken(token)] = &authSession{
+		Created:  now,
+		LastSeen: now,
+		IP:       ip,
+		Agent:    describeAgent(r.UserAgent()),
+		Binding:  g.binding,
+	}
+	g.persistLocked()
 	g.mu.Unlock()
 
 	log.Printf("auth: signed in from %s", ip)

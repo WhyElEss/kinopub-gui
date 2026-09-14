@@ -238,7 +238,7 @@ function LoginScreen({
 
         <p className="mt-4 flex items-center justify-center gap-1.5 text-xs text-slate-600">
           <ShieldCheck className="h-3.5 w-3.5" />
-          {t("Sessions live on the server and end when it restarts.")}
+          {t("A sign-in lasts 30 days on this device.")}
         </p>
       </div>
     </div>

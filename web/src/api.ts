@@ -492,6 +492,24 @@ export interface TotpStatus {
   sessions: number;
 }
 
+// One browser signed in to this server. The id names the row and is useless as
+// a cookie; the token itself never leaves the browser that holds it.
+export interface AuthSession {
+  id: string;
+  agent: string;
+  ip: string;
+  created: string;
+  lastSeen: string;
+  expires: string;
+  current: boolean;
+}
+
+export interface SessionList {
+  ttlDays: number;
+  persisted: boolean;
+  sessions: AuthSession[];
+}
+
 export interface TotpEnrolment {
   secret: string;
   uri: string;
@@ -575,6 +593,10 @@ export const api = {
   totpEnable: (code: string) => req<{ ok: boolean; note: string }>("POST", "/api/auth/totp/enable", { code }),
   totpDisable: (password: string, code: string) =>
     req<{ ok: boolean }>("POST", "/api/auth/totp/disable", { password, code }),
+  sessions: () => req<SessionList>("GET", "/api/auth/sessions"),
+  revokeSession: (id: string) => req<{ ok: boolean }>("POST", "/api/auth/sessions/revoke", { id }),
+  revokeOtherSessions: () =>
+    req<{ ok: boolean; revoked: number }>("POST", "/api/auth/sessions/revoke-others", {}),
   state: () => req<Snapshot>("GET", "/api/state"),
   ffmpeg: () => req<FFmpegStatus>("GET", "/api/ffmpeg"),
   deps: () => req<DepsView>("GET", "/api/deps"),

@@ -110,6 +110,9 @@ func NewServer(version string, static fs.FS) *Server {
 		os.Getenv("KINOPUB_AUTH_USER"),
 		readTOTPConfig,
 	)
+	// Beside totp.json in the config dir, so a redeploy keeps the phone signed
+	// in. A no-op when no password is configured.
+	s.auth.loadSessions(sessionStorePath())
 	// Teach the scheduler how to launch a job: resolve the single shared API
 	// client (nil when not signed in → run() fails the job with a clear message)
 	// and start the run goroutine. Sharing one client across discovery and every
@@ -326,6 +329,9 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /api/auth/totp/begin", s.handleTOTPBegin)
 	mux.HandleFunc("POST /api/auth/totp/enable", s.handleTOTPEnable)
 	mux.HandleFunc("POST /api/auth/totp/disable", s.handleTOTPDisable)
+	mux.HandleFunc("GET /api/auth/sessions", s.handleSessions)
+	mux.HandleFunc("POST /api/auth/sessions/revoke", s.handleSessionRevoke)
+	mux.HandleFunc("POST /api/auth/sessions/revoke-others", s.handleSessionRevokeOthers)
 
 	// kino.pub official-API (device-code) auth.
 	mux.HandleFunc("GET /api/kp/status", s.handleKPStatus)
