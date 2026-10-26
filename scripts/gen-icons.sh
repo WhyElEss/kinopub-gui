@@ -42,6 +42,14 @@ go run "$ROOT/scripts/icogen" -o "$OUT/icon.ico" \
   "$TMP/16.png" "$TMP/32.png" "$TMP/48.png" "$TMP/64.png" "$TMP/128.png" "$TMP/256.png"
 rm -rf "$TMP"
 
+# --- web icons next to favicon.svg: a PNG and an .ico for the browser tab, and
+# the 180 px apple-touch-icon Safari's Favorites and the iOS home screen use.
+# The touch icon is drawn without the rounded corner, which they add themselves.
+render 32 "$ROOT/web/public/favicon-32.png"
+go run "$ROOT/scripts/icogen" -o "$ROOT/web/public/favicon.ico" "$ROOT/web/public/favicon-32.png"
+sed 's/<rect width="64" height="64" rx="14"/<rect width="64" height="64"/' "$SVG" \
+  | rsvg-convert -w 180 -h 180 -o "$ROOT/web/public/apple-touch-icon.png"
+
 # --- tray icons embedded into the GUI binary (go:embed needs them in-package) ---
 cp "$OUT/icon-256.png" "$ROOT/cmd/kinopub-gui/trayicon.png"
 cp "$OUT/icon.ico"     "$ROOT/cmd/kinopub-gui/trayicon.ico"
