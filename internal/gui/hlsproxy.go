@@ -44,8 +44,13 @@ func randomKey(n int) []byte {
 
 var hlsAttrURIRe = regexp.MustCompile(`URI="([^"]+)"`)
 
-// hlsUserAgent matches the official kino.pub Kodi addon's User-Agent, so the CDN
-// treats the player's segment fetches like the sanctioned client.
+// hlsUserAgent is the User-Agent the in-app player's manifest and segment
+// fetches carry: a desktop Chrome 119 string, which is what a browser playing
+// the same stream would send.
+//
+// The comment here used to claim this was the official kino.pub Kodi addon's
+// User-Agent. It is not — the value is plain Chrome, and what the addon sends
+// has not been checked.
 const hlsUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
 
 // signHLS returns the HMAC tag for a target URL.

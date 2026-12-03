@@ -5,8 +5,10 @@
 package httpx
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -37,33 +39,86 @@ type browserTransport struct {
 	proxyURL  *url.URL
 	mu        sync.Mutex
 	h1        *http.Transport
-	h2Clients map[string]*http2.ClientConn // host → h2 conn
+	h2Clients map[string]*http2.ClientConn // addr → h2 conn
+	alpn      map[string]string            // addr → protocol ALPN last chose
+
+	// dialTLSFn is the seam the tests use. Production leaves it nil and the
+	// real dialTLS runs: a uTLS handshake against a public CDN cannot be
+	// stood up inside a unit test, so counting handshakes needs a stand-in.
+	dialTLSFn func(ctx context.Context, addr string) (net.Conn, string, error)
 }
 
+// dial opens a TLS connection and reports the negotiated protocol.
+func (t *browserTransport) dial(ctx context.Context, addr string) (net.Conn, string, error) {
+	if t.dialTLSFn != nil {
+		return t.dialTLSFn(ctx, addr)
+	}
+	return t.dialTLS(ctx, addr)
+}
+
+// RoundTrip sends req, reusing what is already known about the host.
+//
+// The ALPN map is what makes this cheap. ALPN is only readable from a finished
+// TLS handshake, so the first request to a host must dial to find out which
+// protocol to speak. This used to happen on EVERY request: a full TCP connect
+// plus a Chrome-fingerprint TLS handshake, then — for a pooled HTTP/2
+// connection — conn.Close() on the brand-new connection, and for HTTP/1.1
+// conn.Close() followed by http.Transport dialing again. On a series download
+// that is one wasted handshake per segment, against a CDN that is being
+// watched for exactly that kind of traffic.
+//
+// A host does not change its mind about h2 vs http/1.1 between requests, so
+// the first answer is remembered and later requests go straight to the pool.
 func (t *browserTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme != "https" {
 		// Plain HTTP — use default transport.
 		return http.DefaultTransport.RoundTrip(req)
 	}
 
-	// Establish TLS connection with Chrome fingerprint.
 	addr := req.URL.Host
 	if !hasPort(addr) {
 		addr += ":443"
 	}
 
+	t.mu.Lock()
+	proto, known := t.alpn[addr]
+	cc := t.h2Clients[addr]
+	t.mu.Unlock()
+
+	if known && proto != "h2" {
+		// HTTP/1.1: the pooled transport dials (with the uTLS fingerprint,
+		// through DialTLSContext) and reuses connections on its own.
+		return t.h1Transport().RoundTrip(req)
+	}
+	if known && cc != nil {
+		resp, err := cc.RoundTrip(req)
+		if err == nil {
+			return resp, nil
+		}
+		// Stale connection: drop it and dial a fresh one below.
+		t.mu.Lock()
+		if t.h2Clients[addr] == cc {
+			delete(t.h2Clients, addr)
+		}
+		t.mu.Unlock()
+	}
+
+	// First request to this host, or the h2 connection went away.
 	ctx := req.Context()
-	tlsConn, alpn, err := t.dialTLS(ctx, addr)
+	tlsConn, negotiated, err := t.dial(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
+	t.mu.Lock()
+	if t.alpn == nil {
+		t.alpn = make(map[string]string)
+	}
+	t.alpn[addr] = negotiated
+	t.mu.Unlock()
 
-	if alpn == "h2" {
-		// HTTP/2
+	if negotiated == "h2" {
 		return t.roundTripH2(req, tlsConn, addr)
 	}
-
-	// HTTP/1.1
 	return t.roundTripH1(req, tlsConn)
 }
 
@@ -112,20 +167,42 @@ func (t *browserTransport) dialProxy(ctx context.Context, addr string) (net.Conn
 			conn.Close()
 			return nil, fmt.Errorf("proxy CONNECT write: %w", err)
 		}
-		// Read response without buffering — we need the raw conn afterwards.
-		buf := make([]byte, 4096)
-		n, err := conn.Read(buf)
+		// The reply has to be parsed, not sliced. One Read is not one response:
+		// TCP may hand back the status line in pieces, and the old
+		// string(buf[9:12]) == "200" test both mis-read a split reply as a
+		// failure and left any header bytes beyond that first Read sitting in
+		// the socket, where the TLS handshake would then read them as records.
+		//
+		// resp.Body is deliberately NOT closed: for a 200 to CONNECT there is
+		// no body framing, so Close would try to drain to EOF and block on a
+		// tunnel that is about to carry TLS.
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, req)
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("proxy CONNECT read: %w", err)
 		}
-		if n < 12 || string(buf[9:12]) != "200" {
+		if resp.StatusCode != http.StatusOK {
 			conn.Close()
-			return nil, fmt.Errorf("proxy CONNECT failed: %s", string(buf[:n]))
+			return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
 		}
-		return conn, nil
+		// Anything the parser read past the headers belongs to the tunnel, and
+		// the raw conn handed to uTLS would never see it — the old single-Read
+		// code dropped those bytes on the floor. The reader is handed on
+		// instead, so the handshake sees the stream whole.
+		return &bufferedConn{Conn: conn, r: br}, nil
 	}
 }
+
+// bufferedConn is a connection whose reads come from r first: the bytes a
+// bufio.Reader had already pulled off the socket while parsing the proxy's
+// CONNECT reply, then the socket itself.
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 func (t *browserTransport) dialTLS(ctx context.Context, addr string) (net.Conn, string, error) {
 	conn, err := t.dialProxy(ctx, addr)
@@ -149,30 +226,27 @@ func (t *browserTransport) dialTLS(ctx context.Context, addr string) (net.Conn, 
 }
 
 func (t *browserTransport) roundTripH2(req *http.Request, conn net.Conn, addr string) (*http.Response, error) {
+	// A concurrent first request to the same host may have won the race and
+	// already registered a connection; use it and drop ours rather than
+	// keeping two.
 	t.mu.Lock()
 	if t.h2Clients == nil {
 		t.h2Clients = make(map[string]*http2.ClientConn)
 	}
-
-	// Check for existing h2 connection to this host.
-	host := req.URL.Host
-	if cc, ok := t.h2Clients[host]; ok {
+	if cc, ok := t.h2Clients[addr]; ok {
 		t.mu.Unlock()
-		// Try existing connection first.
 		resp, err := cc.RoundTrip(req)
 		if err == nil {
-			conn.Close() // don't need the new connection
+			conn.Close()
 			return resp, nil
 		}
-		// Connection stale — remove and use new one.
 		t.mu.Lock()
-		delete(t.h2Clients, host)
-		t.mu.Unlock()
-	} else {
-		t.mu.Unlock()
+		if t.h2Clients[addr] == cc {
+			delete(t.h2Clients, addr)
+		}
 	}
+	t.mu.Unlock()
 
-	// Create new HTTP/2 client connection.
 	tr := &http2.Transport{}
 	cc, err := tr.NewClientConn(conn)
 	if err != nil {
@@ -181,7 +255,7 @@ func (t *browserTransport) roundTripH2(req *http.Request, conn net.Conn, addr st
 	}
 
 	t.mu.Lock()
-	t.h2Clients[host] = cc
+	t.h2Clients[addr] = cc
 	t.mu.Unlock()
 
 	return cc.RoundTrip(req)
@@ -190,10 +264,17 @@ func (t *browserTransport) roundTripH2(req *http.Request, conn net.Conn, addr st
 func (t *browserTransport) roundTripH1(req *http.Request, conn net.Conn) (*http.Response, error) {
 	// The pre-established conn can't be easily injected into http.Transport,
 	// so we close it and re-dial via DialTLSContext — this preserves both
-	// proxy routing and the uTLS Chrome fingerprint for H1 connections.
+	// proxy routing and the uTLS Chrome fingerprint for H1 connections. This
+	// costs one extra handshake per host, not per request: RoundTrip remembers
+	// that the host chose HTTP/1.1 and goes straight to h1Transport afterwards.
 	conn.Close()
+	return t.h1Transport().RoundTrip(req)
+}
 
+// h1Transport returns the pooling HTTP/1.1 transport, creating it once.
+func (t *browserTransport) h1Transport() *http.Transport {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.h1 == nil {
 		self := t // capture for closure
 		t.h1 = &http.Transport{
@@ -201,15 +282,12 @@ func (t *browserTransport) roundTripH1(req *http.Request, conn net.Conn) (*http.
 			IdleConnTimeout:     90 * time.Second,
 			MaxIdleConnsPerHost: 10,
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				tlsConn, _, err := self.dialTLS(ctx, addr)
+				tlsConn, _, err := self.dial(ctx, addr)
 				return tlsConn, err
 			},
 		}
 	}
-	h1 := t.h1
-	t.mu.Unlock()
-
-	return h1.RoundTrip(req)
+	return t.h1
 }
 
 func hasPort(addr string) bool {

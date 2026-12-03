@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -270,10 +271,10 @@ func (c *Client) oauth(ctx context.Context, path string, vals url.Values, out an
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if c.debug != nil {
-		c.debug(fmt.Sprintf("POST %s?%s -> HTTP %d: %s", path, grantOf(vals), resp.StatusCode, snippet(body)))
+		c.debug(fmt.Sprintf("POST %s?%s -> HTTP %d: %s", path, grantOf(vals), resp.StatusCode, redactTokens(snippet(body))))
 	}
 	if jerr := json.Unmarshal(body, out); jerr != nil {
-		return resp.StatusCode, fmt.Errorf("kino.pub auth: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return resp.StatusCode, fmt.Errorf("kino.pub auth: HTTP %d: %s", resp.StatusCode, redactTokens(strings.TrimSpace(string(body))))
 	}
 	return resp.StatusCode, nil
 }
@@ -392,6 +393,21 @@ func (c *Client) doGet(ctx context.Context, path string, q url.Values, out any, 
 		return fmt.Errorf("kino.pub API %s: decode: %w", path, err)
 	}
 	return nil
+}
+
+// tokenValueRe matches the VALUE of any token or code field in a JSON body.
+//
+// The OAuth response to a device or refresh grant is the token set itself, and
+// both the debug line and the parse-error message used to carry it verbatim —
+// so the credentials this program takes care to encrypt at rest (credstore)
+// would sit in the container log in plain text, where `docker logs` hands them
+// to anyone who can read it and nothing rotates them away.
+var tokenValueRe = regexp.MustCompile(`("(?:access|refresh|device|user)?_?(?:token|code)"\s*:\s*")[^"]*"`)
+
+// redactTokens blanks token values while leaving the shape of the body legible,
+// which is all a diagnostic line needs.
+func redactTokens(s string) string {
+	return tokenValueRe.ReplaceAllString(s, `${1}REDACTED"`)
 }
 
 func snippet(b []byte) string {
