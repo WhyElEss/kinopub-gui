@@ -108,7 +108,9 @@ func TestATrailingNewlineIsHarmless(t *testing.T) {
 
 func newTestGate(t *testing.T, totp func() totpConfig) *authGate {
 	t.Helper()
-	return newAuthGate(testHash(t), "", totp)
+	g := newAuthGate(testHash(t), "", totp)
+	g.globalDelay = 0 // the flood slowdown is a real delay; tests don't wait for it
+	return g
 }
 
 func loginReq() *http.Request {
@@ -200,19 +202,46 @@ func TestLoginCountsTheCloudflareAddress(t *testing.T) {
 	}
 }
 
-// The global limiter is what still holds when someone reaches the port directly
-// and forges the header.
-func TestLoginRateLimitsGloballyAcrossForgedAddresses(t *testing.T) {
+// Someone who reaches the port directly can forge the header and so spend a
+// fresh per-client budget on every attempt. The global counter answers that by
+// making every attempt slow — not by refusing it, which is what it used to do:
+// twenty failures closed the form for the owner as well, and repeating that
+// cost an attacker nothing. See login.
+func TestLoginGlobalFloodSlowsAttemptsWithoutRefusingThem(t *testing.T) {
 	g := newTestGate(t, nil)
 	for i := 0; i < maxFailGlobal; i++ {
 		r := loginReq()
 		r.Header.Set("CF-Connecting-IP", fmt.Sprintf("203.0.113.%d", i))
 		g.login(r, "admin", "wrong", "")
 	}
-	fresh := loginReq()
-	fresh.Header.Set("CF-Connecting-IP", "198.51.100.1")
-	if _, err := g.login(fresh, "admin", testPassword, ""); err != errTooManyAttempts {
-		t.Errorf("a never-seen address got through the global limit: %v", err)
+
+	g.mu.Lock()
+	flooded := g.globalFlood()
+	g.mu.Unlock()
+	if !flooded {
+		t.Fatal("the global counter did not reach the flood threshold")
+	}
+
+	// A forged address still gets no free attempts beyond its own budget.
+	forger := func() *http.Request {
+		r := loginReq()
+		r.Header.Set("CF-Connecting-IP", "198.51.100.1")
+		return r
+	}
+	for i := 0; i < maxFailPerIP; i++ {
+		if _, err := g.login(forger(), "admin", "wrong", ""); err != errLoginRefused {
+			t.Fatalf("attempt %d: err = %v, want a refusal", i, err)
+		}
+	}
+	if _, err := g.login(forger(), "admin", testPassword, ""); err != errTooManyAttempts {
+		t.Errorf("the per-client limit did not bite during a flood: %v", err)
+	}
+
+	// And the owner, who knows the password, still gets in.
+	owner := loginReq()
+	owner.Header.Set("CF-Connecting-IP", "192.168.2.50")
+	if _, err := g.login(owner, "admin", testPassword, ""); err != nil {
+		t.Errorf("the owner was refused during a flood: %v", err)
 	}
 }
 

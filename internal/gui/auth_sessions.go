@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -91,10 +92,19 @@ func (g *authGate) loadSessions(path string) {
 	}
 	var parsed struct {
 		Sessions map[string]*authSession `json:"sessions"`
+		// The last TOTP step accepted, so a restart does not hand a shoulder-
+		// surfed code a second chance inside its own 30-second window.
+		LastTOTPStep int64 `json:"lastTotpStep,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		log.Printf("auth: %s is not valid JSON — starting with no sessions", path)
 		return
+	}
+	// A step from the future is either a clock that moved back or a tampered
+	// file; refusing it would lock the owner out, so it is simply ignored.
+	if step := parsed.LastTOTPStep; step > 0 && step <= now.Unix()/totpStepSeconds {
+		g.lastTOTPStep = step
+		g.haveLastStep = true
 	}
 	dropped := 0
 	for key, s := range parsed.Sessions {
@@ -117,7 +127,11 @@ func (g *authGate) persistLocked() {
 	if g.storePath == "" {
 		return
 	}
-	body, err := json.MarshalIndent(map[string]any{"version": 1, "sessions": g.sessions}, "", "  ")
+	stored := map[string]any{"version": 1, "sessions": g.sessions}
+	if g.haveLastStep {
+		stored["lastTotpStep"] = g.lastTOTPStep
+	}
+	body, err := json.MarshalIndent(stored, "", "  ")
 	if err == nil {
 		err = os.MkdirAll(filepath.Dir(g.storePath), 0o755)
 	}
@@ -221,32 +235,44 @@ func (g *authGate) revokeSession(r *http.Request, id string) error {
 
 // describeAgent turns a User-Agent into the name the list shows. Only the label
 // is stored.
+//
+// Every pattern here is a literal substring, so this is strings.Contains and
+// not a regexp. It used to call regexp.MustCompile INSIDE the function, once
+// per alternative: up to nine compilations on every sign-in and on every
+// render of the Security panel, for matches a substring search does.
 func describeAgent(ua string) string {
-	has := func(re string) bool { return regexp.MustCompile(re).MatchString(ua) }
+	has := func(needles ...string) bool {
+		for _, n := range needles {
+			if strings.Contains(ua, n) {
+				return true
+			}
+		}
+		return false
+	}
 	browser := ""
 	switch {
-	case has(`Edg/`):
+	case has("Edg/"):
 		browser = "Edge"
-	case has(`Firefox/|FxiOS/`):
+	case has("Firefox/", "FxiOS/"):
 		browser = "Firefox"
-	case has(`Chrome/|CriOS/`):
+	case has("Chrome/", "CriOS/"):
 		browser = "Chrome"
-	case has(`Safari/`):
+	case has("Safari/"):
 		browser = "Safari"
 	}
 	osName := ""
 	switch {
-	case has(`iPhone`):
+	case has("iPhone"):
 		osName = "iPhone"
-	case has(`iPad`):
+	case has("iPad"):
 		osName = "iPad"
-	case has(`Android`):
+	case has("Android"):
 		osName = "Android"
-	case has(`Mac OS X|Macintosh`):
+	case has("Mac OS X", "Macintosh"):
 		osName = "macOS"
-	case has(`Windows`):
+	case has("Windows"):
 		osName = "Windows"
-	case has(`Linux`):
+	case has("Linux"):
 		osName = "Linux"
 	}
 	switch {

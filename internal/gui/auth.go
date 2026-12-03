@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -189,6 +190,13 @@ const (
 	maxFailGlobal  = 20
 	authCookieName = "kinopub_session"
 	maxPasswordLen = 1024
+	// globalThrottleDelay is what one attempt costs once maxFailGlobal failures
+	// have piled up inside the window. It replaces the flat refusal that used
+	// to apply to everyone: see login.
+	globalThrottleDelay = 2 * time.Second
+	// maxConcurrentVerifies bounds the scrypt verifications running at once.
+	// Each asks for 16 MiB, and nothing else limits how many requests arrive.
+	maxConcurrentVerifies = 4
 )
 
 type authSession struct {
@@ -239,6 +247,17 @@ type authGate struct {
 
 	// Swapped in tests. Everything else about time here is real.
 	now func() time.Time
+	// verify is VerifyPassword, behind a field so a test can count how often the
+	// expensive check actually runs — which is what tells a wrong account name
+	// apart from a wrong password from outside.
+	verify func(password, stored string) bool
+	// globalDelay is what an attempt costs once the global failure counter is
+	// over maxFailGlobal. Zero in tests.
+	globalDelay time.Duration
+	// verifySem bounds how many scrypt verifications run at once: each one asks
+	// for 16 MiB (N=16384, r=8), and the login form is reachable from the
+	// internet.
+	verifySem chan struct{}
 }
 
 func newAuthGate(passwordHash, user string, totp func() totpConfig) *authGate {
@@ -254,6 +273,9 @@ func newAuthGate(passwordHash, user string, totp func() totpConfig) *authGate {
 		persistedAt:  map[string]time.Time{},
 		failuresByIP: map[string]*failureCount{},
 		now:          time.Now,
+		verify:       VerifyPassword,
+		globalDelay:  globalThrottleDelay,
+		verifySem:    make(chan struct{}, maxConcurrentVerifies),
 	}
 }
 
@@ -290,10 +312,17 @@ func (g *authGate) sweep(now time.Time) {
 	}
 }
 
+// lockedOut reports whether THIS client has spent its attempts. Called under mu.
+//
+// The global counter is deliberately not part of this: see login.
 func (g *authGate) lockedOut(ip string) bool {
-	if f, ok := g.failuresByIP[ip]; ok && f.count >= maxFailPerIP {
-		return true
-	}
+	f, ok := g.failuresByIP[ip]
+	return ok && f.count >= maxFailPerIP
+}
+
+// globalFlood reports whether the window holds more failures than any honest
+// user produces. Called under mu.
+func (g *authGate) globalFlood() bool {
 	return g.globalFail.count >= maxFailGlobal
 }
 
@@ -445,19 +474,45 @@ func (g *authGate) login(r *http.Request, user, password, code string) (string, 
 	g.mu.Lock()
 	g.sweep(now)
 	locked := g.lockedOut(ip)
+	flood := g.globalFlood()
+	floodCount := g.globalFail.count
 	g.mu.Unlock()
 	if locked {
+		log.Printf("auth: %s is locked out — %d failures within %s", ip, maxFailPerIP, failureWindow)
 		return "", errTooManyAttempts
+	}
+	// A flood of wrong passwords used to close the form for EVERYONE, the owner
+	// included, 20 attempts at a time: anyone who could reach the login could
+	// keep the owner out of it indefinitely, and repeating that every fifteen
+	// minutes costs nothing. The global counter now makes an attempt SLOW
+	// instead of refusing it. The per-client limit above is what actually stops
+	// a brute force; this only takes the speed away from a spread-out one.
+	if flood {
+		log.Printf("auth: %d failures within %s — every sign-in is slowed by %s", floodCount, failureWindow, g.globalDelay)
+		if err := sleepCtx(r.Context(), g.globalDelay); err != nil {
+			return "", err
+		}
 	}
 
 	// Verify even when a field is missing or malformed, so a wrong shape and a
 	// wrong password cost the same time and reveal the same thing. The account
 	// name is folded into the same verdict for the same reason: a wrong name
-	// and a wrong password are indistinguishable from outside.
-	ok := g.sameUser(user) &&
-		password != "" &&
-		len(password) <= maxPasswordLen &&
-		VerifyPassword(password, g.passwordHash)
+	// and a wrong password have to be indistinguishable from outside.
+	//
+	// Which is why the work happens BEFORE the verdict is assembled. Written as
+	// one && chain, Go's short-circuit skipped scrypt entirely whenever the
+	// account name was wrong, and the answer came back in microseconds instead
+	// of the tens of milliseconds a wrong password costs — the account name was
+	// readable from a stopwatch, however identical the response body.
+	candidate := password
+	badShape := candidate == "" || len(candidate) > maxPasswordLen
+	if badShape {
+		// Still pay for a verification, so a malformed field is not a fast path
+		// either. This value cannot match a scrypt hash of any real password.
+		candidate = "\x00"
+	}
+	verified := g.verifyPassword(r.Context(), candidate)
+	ok := g.sameUser(user) && !badShape && verified
 
 	if !ok {
 		g.mu.Lock()
@@ -500,6 +555,9 @@ func (g *authGate) login(r *http.Request, user, password, code string) (string, 
 			g.mu.Lock()
 			g.lastTOTPStep = verdict.Step
 			g.haveLastStep = true
+			// To disk, or a restart would let a code be used a second time
+			// inside its own window.
+			g.persistLocked()
 			g.mu.Unlock()
 		}
 	}
@@ -512,6 +570,9 @@ func (g *authGate) login(r *http.Request, user, password, code string) (string, 
 
 	g.mu.Lock()
 	delete(g.failuresByIP, ip)
+	// Somebody knows the password, so the window's failures were not an attack
+	// that is still in progress: stop slowing the next sign-in down.
+	g.globalFail = failureCount{}
 	g.sessions[hashToken(token)] = &authSession{
 		Created:  now,
 		LastSeen: now,
@@ -524,6 +585,38 @@ func (g *authGate) login(r *http.Request, user, password, code string) (string, 
 
 	log.Printf("auth: signed in from %s", ip)
 	return token, nil
+}
+
+// verifyPassword runs the password check with at most maxConcurrentVerifies of
+// them in flight, so a burst of sign-in attempts cannot ask for unbounded
+// memory. A request that is abandoned while queueing simply fails the check.
+func (g *authGate) verifyPassword(ctx context.Context, password string) bool {
+	select {
+	case g.verifySem <- struct{}{}:
+		defer func() { <-g.verifySem }()
+	case <-ctx.Done():
+		return false
+	}
+	verify := g.verify
+	if verify == nil {
+		verify = VerifyPassword
+	}
+	return verify(password, g.passwordHash)
+}
+
+// sleepCtx waits for d unless the request goes away first.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 var (
