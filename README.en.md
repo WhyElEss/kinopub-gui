@@ -130,7 +130,7 @@ docker compose run --rm kinopub-gui -hash-password
 
 It prompts twice with echo off and prints a `KINOPUB_AUTH_PASSWORD_HASH=…` line to paste into `deploy/auth.env` by hand (see `deploy/auth.env.example`). The command itself **saves nothing** — it runs inside the container, where that file is not even mounted. Twelve characters minimum.
 
-Two files, and the split is not cosmetic. `deploy/.env` is what compose substitutes into `docker-compose.yml`; `deploy/auth.env` is what the app itself is handed. An scrypt hash is `$`-separated, and compose interpolates `${...}` inside env values — **`env_file` included**, which is the part that is easy to get wrong: `$Nk7pQr…` reads as a variable reference and expands to nothing, and compose only warns. So `auth.env` carries `format: raw` (needs compose v2.24+; on an older one, escape every `$` as `$$`). It also keeps `TUNNEL_TOKEN` in `.env` and out of the app's container, which has no business holding it.
+Two files, and the split is not cosmetic. `deploy/.env` is what compose substitutes into `docker-compose.yml`; `deploy/auth.env` is what the app itself is handed. An scrypt hash is `$`-separated, and compose interpolates `${...}` inside env values — **`env_file` included**, which is the part that is easy to get wrong: `$Nk7pQr…` reads as a variable reference and expands to nothing, and compose only warns. So `auth.env` carries `format: raw` (added in compose **v2.30.0**; on an older one, escape every `$` as `$$`). It also keeps `TUNNEL_TOKEN` in `.env` and out of the app's container, which has no business holding it.
 
 A hash that looks truncated is a startup **error**, not a warning: quietly running with no password because a paste lost its tail is the failure nobody notices.
 
@@ -185,6 +185,8 @@ You can also paste a kino.pub link directly on the **Download** page if you alre
 From a title's detail view (or the Download page), tick the seasons/episodes you want, pick a quality, and hit **Start download**. Progress shows up under **Queue** — overall, per-episode, and per track, with speed and ETA.
 
 An **Advanced options** panel covers the fine print: container (MKV / MP4), concurrency, retries, request throttle, proxy (HTTP/HTTPS/SOCKS5), *Force re-download* and *No chunked download* toggles, verbose logs, and an extra-ffmpeg-args field. It's pre-filled from your Settings, so most of the time you can leave it alone.
+
+The ffmpeg-args field takes **settings only, not files**: an argument that looks like a path or a URL (`/`, `./`, `~`, `://`, `movie=`, `file:`, `pipe:`), and `-i`, `-attach`, `-passlogfile`, `-protocol_whitelist` and `-safe`, are refused with an error. Otherwise that field would be a way to read or overwrite any file the container can see — `/config/kinopub/credentials.enc` included. The path to ffmpeg itself cannot be set at all: it always comes from `PATH`.
 
 **Following a show that is still airing.** The episode list is captured when a download is queued, so a series with 3 of 10 episodes out stays a three-episode download forever. The **Follow** button on a title's page lifts that: the app asks kino.pub what the series has now, every few hours, and queues whatever is missing from disk — at the quality, voiceover, folder and name template that were selected when following started.
 
@@ -299,14 +301,15 @@ Then open `http://<server-ip>:8765` from any device on the network and sign in t
 
 What matters about this setup:
 
-- the container starts with `-addr 0.0.0.0:8765 -lan -no-open -no-self-update`; without `KINOPUB_AUTH_PASSWORD_HASH` in `deploy/.env` **there is no authentication**, so keep the port inside your local network;
-- with a password in `deploy/.env` every request needs a session, and `deploy/docker-compose.yml` brings up `cloudflared` alongside — a public address with no port forwarded anywhere. The tunnel token lives in the same `.env` (mode 0600) rather than on the command line, where `ps` would show it. Comment the `cloudflared` service out for a LAN-only install;
+- the container starts with `-addr 0.0.0.0:8765 -lan -no-open -no-self-update`; without `KINOPUB_AUTH_PASSWORD_HASH` in `deploy/auth.env` **there is no authentication**, so keep the port inside your local network;
+- with a password in `deploy/auth.env` every request needs a session, and `deploy/docker-compose.yml` brings up `cloudflared` alongside — a public address with no port forwarded anywhere. The tunnel token lives in the same `.env` (mode 0600) rather than on the command line, where `ps` would show it. Comment the `cloudflared` service out for a LAN-only install;
 - the second factor, once enrolled, is `/config/totp.json` — the same named volume as the settings and the kino.pub tokens, so it survives a rebuild;
 - the folder picker in the UI browses the **container's** filesystem — only what you mounted can be chosen (`/mnt/share/Media` → `/media` in the example);
 - `user: "1000:1000"` — files are written as the media library's owner, not as root;
 - `/config` (settings and the encrypted kino.pub tokens) lives in the named volume `kinopub-config` rather than in the repo directory — otherwise a `git clone`/rsync over the sources would wipe the saved login. Read it with `docker run --rm -v kinopub-config:/c alpine cat /c/kinopub/gui.json`;
 - `KINOPUB_OUTPUT_DIR` seeds the output folder on first run (after that the value comes from settings);
-- `/etc/machine-id` is mounted from the host: the token encryption key derives from it, and without the file it falls back to the boot id, which changes on every reboot — the login would be lost each time;
+- `/etc/machine-id` is mounted from the host: the token encryption key derives from it, and without the file it falls back to the boot id, which changes on every reboot — the login would be lost each time. That file is world-readable on the host, so the encryption protects `credentials.enc` from being carried to another machine, **not** from anyone who already has access to the server itself;
+- the container has a `pids_limit`, log rotation (10 MB × 3) and a healthcheck on `/api/auth/meta`. There is no memory limit and there cannot be one: Raspberry Pi OS boots with `cgroup_disable=memory` on the kernel command line, and Docker discards such a limit silently (`docker info` prints "No memory limit support");
 - the in-app updater is disabled: update the image by rebuilding (`docker compose up -d --build`).
 
 ---

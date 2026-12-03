@@ -60,9 +60,12 @@ func printPasswordHash() int {
 	// that never got the password.
 	out := os.Stdout
 	fmt.Fprint(out, "\n=== NOTHING HAS BEEN SAVED ===\n")
-	fmt.Fprint(out, "Copy the line below into deploy/.env ON THE HOST by hand, using an\n")
+	fmt.Fprint(out, "Copy the line below into deploy/auth.env ON THE HOST by hand, using an\n")
 	fmt.Fprint(out, "editor rather than a shell redirect, so the hash stays out of your\n")
-	fmt.Fprint(out, "shell history. Then: docker compose up -d kinopub-gui\n\n")
+	fmt.Fprint(out, "shell history. auth.env, NOT .env: compose expands ${...} inside env\n")
+	fmt.Fprint(out, "values, and a $-separated scrypt hash in .env is eaten with nothing but\n")
+	fmt.Fprint(out, "a warning. auth.env is read with `format: raw`, which is what stops it.\n")
+	fmt.Fprint(out, "Then: docker compose up -d kinopub-gui\n\n")
 	fmt.Fprintf(out, "KINOPUB_AUTH_PASSWORD_HASH=%s\n\n", hash)
 	fmt.Fprint(out, "The username defaults to \"admin\"; set KINOPUB_AUTH_USER to change it.\n")
 	fmt.Fprint(out, "Add the second factor from Settings → Security once you are signed in.\n")
