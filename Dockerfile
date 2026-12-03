@@ -4,7 +4,7 @@
 # The image builds for whatever platform Docker targets — on the Raspberry Pi
 # that is linux/arm64 natively, so no emulation is involved.
 
-FROM node:20-alpine AS web
+FROM node:22-alpine AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json* ./
 # npm ci needs a lockfile; fall back to install when the repo has none.
@@ -25,7 +25,12 @@ ARG VERSION=docker
 RUN CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${VERSION}" -trimpath \
     -o /out/kinopub-gui ./cmd/kinopub-gui
 
-FROM alpine:3.21
+# The runtime base tracks a SUPPORTED Alpine branch, and that is the whole
+# requirement: once a branch reaches its end of support (alpinelinux.org/releases
+# lists the dates) its packages stop getting security fixes, and ffmpeg here
+# parses files fetched from the internet. 3.21 went out of support on
+# 2026-11-01 and the image was still on it.
+FROM alpine:3.24
 # ffmpeg/ffprobe do the muxing; ca-certificates for TLS to kino.pub; tzdata so
 # TZ= gives correct timestamps in the log.
 RUN apk add --no-cache ffmpeg ca-certificates tzdata

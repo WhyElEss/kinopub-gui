@@ -31,6 +31,49 @@ services:
     container_name: kinopub-gui
     restart: unless-stopped
 
+    # A fork bomb inside the container stays inside it. The `pids` controller IS
+    # available on this host (/proc/cgroups lists pids, enabled=1), unlike the
+    # memory one. Idle is 10 PIDs (docker stats, 2026-12-03); ffmpeg's threads
+    # are what the headroom is for.
+    pids_limit: 256
+
+    # There is deliberately NO mem_limit here. This host boots with
+    # `cgroup_disable=memory` on the kernel command line (Raspberry Pi OS
+    # default — see /proc/cmdline), /proc/cgroups lists no memory controller,
+    # and `docker info` prints "WARNING: No memory limit support". Docker would
+    # accept mem_limit, warn, and discard it, which is worse than not writing
+    # it: the file would claim a limit the kernel never applies. Enabling it
+    # means adding `cgroup_enable=memory` to /boot/firmware/cmdline.txt and
+    # rebooting the whole NAS, which is a decision about the box, not about
+    # this app.
+
+    # Without this the log grows until the SD card is full: the daemon's
+    # default driver is json-file (docker info) and /etc/docker/daemon.json
+    # sets no rotation, so every container on this box keeps everything it has
+    # ever written. 10 MB × 3 is an upper bound of 30 MB per container.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # /api/auth/meta is the one endpoint that answers before a session exists
+    # (see the exempt list in internal/gui/auth.go) and a loopback Host is
+    # always allowed (isLoopbackHost in internal/gui/server.go), so this works
+    # with a password set and without one. wget is busybox's, present in the
+    # alpine runtime image as /usr/bin/wget -> /bin/busybox.
+    #
+    # This REPORTS health in `docker ps`; it does not restart anything. Docker
+    # outside swarm takes no action on an unhealthy container, and nothing here
+    # watches it — the value is that a wedged server is visible instead of
+    # looking fine because the process is still alive.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8765/api/auth/meta"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
     # Files are written as this user, so they land in the media library owned by
     # the host account rather than by root.
     user: "1000:1000"
@@ -48,7 +91,9 @@ services:
     # start rather than serving with a password nobody could match, which is
     # how this was caught; `format: raw` is what stops it happening at all.
     #
-    # Needs compose v2.24+. On an older one, escape every $ in the hash as $$.
+    # `format: raw` arrived in compose v2.30.0 (its release notes: "Add support
+    # for raw env_file format"); v2.24 does NOT have it, which is what this
+    # comment used to say. On an older compose, escape every $ in the hash as $$.
     #
     # A file of its own rather than .env for a second reason: .env carries
     # TUNNEL_TOKEN, and this container has no business holding it. Nothing here
@@ -106,6 +151,12 @@ services:
     container_name: cloudflared-kinopub
     restart: unless-stopped
     command: tunnel --no-autoupdate run
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
     depends_on:
