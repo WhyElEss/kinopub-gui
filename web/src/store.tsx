@@ -19,6 +19,7 @@ import {
   type UpdateStatus,
   type WatchView,
 } from "./api";
+import { nextReconnectDelay, RECONNECT_MIN_MS } from "./lib/reconnect";
 import { applyTheme, normalizeTheme } from "./theme";
 import {
   DEFAULT_DIR_TEMPLATE,
@@ -170,11 +171,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let es: EventSource | null = null;
     let stopped = false;
     let retry: number | undefined;
+    // Reconnect delay, growing. A fixed 1500 ms meant every open tab hit a
+    // server that was down with 40 requests a minute for as long as it stayed
+    // down — and a redeploy of this app takes longer than that.
+    let backoff = RECONNECT_MIN_MS;
 
     const connect = () => {
       if (stopped) return;
       es = new EventSource("/api/events");
       es.onopen = () => {
+        backoff = RECONNECT_MIN_MS;
         setConnected(true);
         // Re-check on every (re)connect. After a self-update restart this runs
         // against the fresh process (empty cache), so the banner clears.
@@ -199,7 +205,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             if (m.required && !m.signedIn) triggerUnauthorized();
           })
           .catch(() => {});
-        retry = window.setTimeout(connect, 1500);
+        retry = window.setTimeout(connect, backoff);
+        backoff = nextReconnectDelay(backoff);
       };
       es.onmessage = (ev) => {
         if (!ev.data) return;
