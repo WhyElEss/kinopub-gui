@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -113,9 +114,15 @@ const (
 
 // depDownload is one archive to fetch and the tool basenames to extract from it.
 type depDownload struct {
-	url      string
-	kind     archiveKind
-	binaries []string // basenames without extension, e.g. "ffmpeg", "ffprobe"
+	url string
+	// checksums is the URL of a "sha256  filename" list that covers url's own
+	// basename. When it is set, verification is MANDATORY: the archive is
+	// unpacked into files that are then marked executable and run, so a
+	// download nobody checked is a download nobody should run. Empty means the
+	// publisher offers no hash at all — see ffmpegInstallPlan.
+	checksums string
+	kind      archiveKind
+	binaries  []string // basenames without extension, e.g. "ffmpeg", "ffprobe"
 }
 
 // ffmpegInstallPlan returns the per-platform download plan and whether automatic
@@ -123,18 +130,30 @@ type depDownload struct {
 // builds: gyan/BtbN (Windows, Linux) and evermeet.cx (macOS).
 func ffmpegInstallPlan() ([]depDownload, bool) {
 	const btbn = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+	// The rolling `latest` release carries a checksums.sha256 listing every
+	// asset in it by the same basename this plan downloads (verified
+	// 2026-12-03: HTTP 200, lines of the form
+	// "<sha256>  ffmpeg-master-latest-win64-gpl.zip").
+	const btbnSums = btbn + "checksums.sha256"
 	switch runtime.GOOS {
 	case "windows":
 		if runtime.GOARCH == "amd64" {
 			return []depDownload{{
-				url:      btbn + "ffmpeg-master-latest-win64-gpl.zip",
-				kind:     kindZip,
-				binaries: []string{"ffmpeg", "ffprobe"},
+				url:       btbn + "ffmpeg-master-latest-win64-gpl.zip",
+				checksums: btbnSums,
+				kind:      kindZip,
+				binaries:  []string{"ffmpeg", "ffprobe"},
 			}}, true
 		}
 	case "darwin":
 		// evermeet ships separate static (Intel) builds; they run natively on
 		// Intel and via Rosetta on Apple Silicon.
+		//
+		// No checksums URL: evermeet publishes a detached GPG signature
+		// (".zip.sig" in https://evermeet.cx/ffmpeg/info/ffmpeg/release) and no
+		// hash, and checking that signature would mean shipping and trusting a
+		// pinned public key. These two downloads are therefore trusted on TLS
+		// alone — the one place in this program where that is still true.
 		return []depDownload{
 			{url: "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip", kind: kindZip, binaries: []string{"ffmpeg"}},
 			{url: "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip", kind: kindZip, binaries: []string{"ffprobe"}},
@@ -142,9 +161,9 @@ func ffmpegInstallPlan() ([]depDownload, bool) {
 	case "linux":
 		switch runtime.GOARCH {
 		case "amd64":
-			return []depDownload{{url: btbn + "ffmpeg-master-latest-linux64-gpl.tar.xz", kind: kindTarXz, binaries: []string{"ffmpeg", "ffprobe"}}}, true
+			return []depDownload{{url: btbn + "ffmpeg-master-latest-linux64-gpl.tar.xz", checksums: btbnSums, kind: kindTarXz, binaries: []string{"ffmpeg", "ffprobe"}}}, true
 		case "arm64":
-			return []depDownload{{url: btbn + "ffmpeg-master-latest-linuxarm64-gpl.tar.xz", kind: kindTarXz, binaries: []string{"ffmpeg", "ffprobe"}}}, true
+			return []depDownload{{url: btbn + "ffmpeg-master-latest-linuxarm64-gpl.tar.xz", checksums: btbnSums, kind: kindTarXz, binaries: []string{"ffmpeg", "ffprobe"}}}, true
 		}
 	}
 	return nil, false
@@ -209,10 +228,14 @@ func downloadAndExtract(ctx context.Context, client *http.Client, dl depDownload
 	tmpName := tmp.Name()
 	defer func() { tmp.Close(); os.Remove(tmpName) }()
 
-	if _, err := downloadTo(ctx, client, dl.url, tmp, 400<<20); err != nil {
+	sum, err := downloadTo(ctx, client, dl.url, tmp, 400<<20)
+	if err != nil {
 		return fmt.Errorf("download %s: %w", dl.url, err)
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := verifyArchive(ctx, client, dl, sum); err != nil {
 		return err
 	}
 
@@ -223,6 +246,29 @@ func downloadAndExtract(ctx context.Context, client *http.Client, dl depDownload
 		return extractTarXzBinaries(ctx, tmpName, destDir, dl.binaries)
 	}
 	return fmt.Errorf("unknown archive kind")
+}
+
+// verifyArchive checks a downloaded archive against the publisher's checksum
+// list. What comes out of this archive is written with the executable bit set
+// and then run (verifyTool), so where a hash is published it is not optional:
+// a list that cannot be fetched, or that does not name this file, stops the
+// install instead of being shrugged off.
+func verifyArchive(ctx context.Context, client *http.Client, dl depDownload, gotSum string) error {
+	if dl.checksums == "" {
+		return nil
+	}
+	name := path.Base(dl.url)
+	wantSum, err := fetchChecksum(ctx, client, dl.checksums, name)
+	if err != nil {
+		return fmt.Errorf("checksums for %s: %w", name, err)
+	}
+	if wantSum == "" {
+		return fmt.Errorf("%s is not listed in %s — refusing to install an unverified build", name, dl.checksums)
+	}
+	if !strings.EqualFold(wantSum, gotSum) {
+		return fmt.Errorf("checksum mismatch for %s — refusing to install (got %s, want %s)", name, gotSum, wantSum)
+	}
+	return nil
 }
 
 // extractZipBinaries copies the named tool binaries out of a zip into destDir.

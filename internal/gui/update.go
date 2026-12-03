@@ -19,7 +19,17 @@ import (
 )
 
 // updateRepo is the GitHub repository whose releases this binary updates from.
-const updateRepo = "ZioSHik/kinopub-gui"
+//
+// This fork, NOT upstream. The fork carries the whole authentication layer —
+// password, sessions, the second factor, the Host guard — and upstream's
+// binaries do not. Pointing the self-updater at ZioSHik/kinopub-gui, as it was,
+// meant that one POST /api/update/apply from a signed-in session would replace
+// a password-protected server published through the tunnel with a build that
+// has no accounts at all. The fork publishes no releases today
+// (`gh release list --repo WhyElEss/kinopub-gui` is empty, 2026-12-03), so the
+// checker reports nothing to install and apply refuses — which is the correct
+// behaviour for an install that is built from source by docker compose.
+const updateRepo = "WhyElEss/kinopub-gui"
 
 // UpdateStatus describes the result of an update check.
 type UpdateStatus struct {
@@ -229,15 +239,8 @@ func (u *updateChecker) apply(ctx context.Context) (string, error) {
 		}
 	}
 
-	// Verify against checksums.txt when the release provides one.
-	if checksumsURL != "" {
-		want, cerr := fetchChecksum(ctx, u.httpClient(), checksumsURL, assetName())
-		if cerr != nil {
-			return "", fmt.Errorf("checksums: %w", cerr)
-		}
-		if want != "" && !strings.EqualFold(want, sum) {
-			return "", fmt.Errorf("checksum mismatch — refusing to install (got %s, want %s)", sum, want)
-		}
+	if err := verifyAsset(ctx, u.httpClient(), checksumsURL, want, sum, rel.TagName); err != nil {
+		return "", err
 	}
 
 	if err := tmp.Chmod(0o755); err != nil {
@@ -301,6 +304,32 @@ func downloadTo(ctx context.Context, client *http.Client, url string, w io.Write
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifyAsset checks a downloaded release asset against the release's
+// checksums.txt, and is the last thing standing between a download and this
+// program overwriting its own executable.
+//
+// Verification is mandatory, not best-effort. It used to be skipped entirely
+// when the release carried no checksums.txt, and skipped again when the file
+// carried no line for this asset — so a release missing or mis-naming that one
+// file would install whatever had just been downloaded, on the strength of a
+// size match alone.
+func verifyAsset(ctx context.Context, client *http.Client, checksumsURL, assetName, gotSum, tag string) error {
+	if checksumsURL == "" {
+		return fmt.Errorf("release %s has no checksums.txt — refusing to install an unverified binary", tag)
+	}
+	wantSum, err := fetchChecksum(ctx, client, checksumsURL, assetName)
+	if err != nil {
+		return fmt.Errorf("checksums: %w", err)
+	}
+	if wantSum == "" {
+		return fmt.Errorf("checksums.txt in release %s has no line for %s — refusing to install an unverified binary", tag, assetName)
+	}
+	if !strings.EqualFold(wantSum, gotSum) {
+		return fmt.Errorf("checksum mismatch — refusing to install (got %s, want %s)", gotSum, wantSum)
+	}
+	return nil
 }
 
 // fetchChecksum downloads a "sha256  filename" checksums file and returns the
