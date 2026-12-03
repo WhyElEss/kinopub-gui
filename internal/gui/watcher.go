@@ -64,7 +64,18 @@ func (s *Server) watchInterval() time.Duration {
 }
 
 // checkAllWatches checks every active watch in turn, spaced out in time.
+//
+// Only one sweep runs at a time: the background timer and the "Check all"
+// button both land here, and a second sweep would race the first one into
+// queueing the same episode twice. A sweep that finds one already running
+// returns rather than waiting, because the running one is about to do its work
+// anyway.
 func (s *Server) checkAllWatches(ctx context.Context) {
+	if !s.watchSweepMu.TryLock() {
+		return
+	}
+	defer s.watchSweepMu.Unlock()
+
 	for i, w := range s.watches.list() {
 		if w.Paused {
 			continue
@@ -85,12 +96,18 @@ func (s *Server) checkAllWatches(ctx context.Context) {
 // The check's outcome is recorded on the watch either way, so the UI can show
 // when it last ran and what it found.
 func (s *Server) checkWatch(ctx context.Context, id string) ([]string, error) {
+	// One check at a time, across the sweep and the per-title button alike:
+	// findNewEpisodes reads which episodes are already on a card and only then
+	// creates one, and two checks interleaving there queue an episode twice.
+	s.watchCheckMu.Lock()
+	defer s.watchCheckMu.Unlock()
+
 	w, ok := s.watches.get(id)
 	if !ok {
 		return nil, fmt.Errorf("not following this title")
 	}
 
-	queued, available, downloaded, err := s.findNewEpisodes(ctx, w)
+	queued, available, downloaded, err := s.findNew(ctx, w)
 	now := time.Now()
 	s.watches.update(id, func(cur *Watch) {
 		cur.LastCheck = &now

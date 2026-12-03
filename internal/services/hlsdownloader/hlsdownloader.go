@@ -28,6 +28,10 @@ const (
 	// defaultConcurrency is the default number of segments fetched in parallel
 	// across all tracks of an episode.
 	defaultConcurrency = 4
+
+	// partSuffix marks a segment still being written. Only a rename turns one
+	// into a segment the resume scan will trust.
+	partSuffix = ".part"
 )
 
 // Downloader downloads HLS streams by fetching individual segments.
@@ -427,6 +431,10 @@ func (d *Downloader) downloadEpisodeInternal(
 			// here would stream multi-GB byte deltas through the live progress path
 			// in under a second, which the UI's speed/ETA estimator reads as a
 			// gigabytes-per-second download.
+			//
+			// A segment file exists only after fetchSegment renamed a complete,
+			// length-checked body into place, so its presence is enough; a run cut
+			// short leaves a ".part" file, which this name never matches.
 			if info, statErr := os.Stat(segPath); statErr == nil && info.Size() > 0 {
 				continue
 			}
@@ -497,6 +505,12 @@ func (d *Downloader) downloadEpisodeInternal(
 		n := 0
 		for _, seg := range segments {
 			p := filepath.Join(segDir, fmt.Sprintf("seg_%05d.ts", seg.Index))
+			// Sweep up what a run cut short left behind: a ".part" file is a body
+			// that never finished arriving, and keeping it would only confuse the
+			// next attempt's disk-space arithmetic.
+			if _, err := os.Stat(p + partSuffix); err == nil {
+				os.Remove(p + partSuffix)
+			}
 			if info, err := os.Stat(p); err == nil && info.Size() > 0 {
 				recordSegLocked(trackIdx, info.Size())
 				n++
@@ -629,6 +643,14 @@ func (d *Downloader) downloadSegment(ctx context.Context, seg Segment, outPath s
 }
 
 // fetchSegment downloads a single segment to disk.
+//
+// The bytes land in a ".part" file that is renamed into place only once the
+// whole body has arrived and its length checks out. Nothing else does: a
+// segment file that exists is a segment that is complete, which is what the
+// resume scan relies on. Writing straight to outPath used to leave a truncated
+// file behind whenever the process died mid-copy — a container restart, an OOM
+// kill, the Pi losing power — and resume, which only looks at the size, would
+// then splice that stump into the finished video and call the download good.
 func (d *Downloader) fetchSegment(ctx context.Context, segURL, outPath string) (int64, error) {
 	// Per-segment timeout: 120 seconds for slow CDN connections.
 	segCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
@@ -650,21 +672,39 @@ func (d *Downloader) fetchSegment(ctx context.Context, segURL, outPath string) (
 		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	f, err := os.Create(outPath)
+	tmpPath := outPath + partSuffix
+	f, err := os.Create(tmpPath)
 	if err != nil {
+		return 0, err
+	}
+	fail := func(err error) (int64, error) {
+		f.Close()
+		os.Remove(tmpPath)
 		return 0, err
 	}
 
 	n, copyErr := io.Copy(f, resp.Body)
-	closeErr := f.Close()
-
 	if copyErr != nil {
-		os.Remove(outPath)
-		return 0, copyErr
+		return fail(copyErr)
 	}
-	if closeErr != nil {
-		os.Remove(outPath)
-		return 0, closeErr
+	// A body shorter than the CDN promised is a truncated segment, not a short
+	// read: taking it would corrupt the stream silently.
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		return fail(fmt.Errorf("short segment: got %d of %d bytes", n, resp.ContentLength))
+	}
+	if n == 0 {
+		return fail(fmt.Errorf("empty segment"))
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpPath)
+		return 0, err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		os.Remove(tmpPath)
+		return 0, err
 	}
 
 	return n, nil

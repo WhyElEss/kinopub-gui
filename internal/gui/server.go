@@ -31,7 +31,17 @@ type Server struct {
 	mgr      *JobManager
 	settings *settingsStore
 	watches  *watchList
-	updater  *updateChecker
+	// watchCheckMu makes one followed title's check atomic, and watchSweepMu
+	// keeps two sweeps from overlapping. Both exist because the decision "this
+	// episode is not queued yet" and the queueing itself were far apart — a
+	// kino.pub round trip and a walk of the whole library apart — so two checks
+	// could both queue the same episode, and the two downloads then share one
+	// work path and write over each other.
+	watchCheckMu sync.Mutex
+	watchSweepMu sync.Mutex
+	// findNew is findNewEpisodes, behind a field so a test can stand in for it.
+	findNew func(context.Context, Watch) ([]string, int, int, error)
+	updater *updateChecker
 	tools    *toolInstaller
 	restart  func() // set by main to re-exec the freshly installed binary
 	mux      *http.ServeMux
@@ -103,6 +113,9 @@ func NewServer(version string, static fs.FS) *Server {
 		hlsSem:     make(chan struct{}, 4),
 		selfUpdate: true,
 	}
+	// One seam, so a test can prove the serialization in checkWatch without an
+	// API client: the real work of a check goes through this field.
+	s.findNew = s.findNewEpisodes
 	// The login, if one is configured. Built here rather than in main so tests
 	// and the tray build get the same server either way.
 	s.auth = newAuthGate(

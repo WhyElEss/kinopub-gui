@@ -2,6 +2,7 @@ package kinopub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1012,6 +1013,16 @@ func (e *engine) attemptHLSEpisode(
 // transientErrorMarkers are substrings identifying recoverable network/CDN
 // failures: the connection or server hiccupped but is likely to recover, so
 // the episode should be retried later rather than abandoned.
+//
+// Every marker here has to be a phrase that cannot occur by accident. The bare
+// status numbers that used to sit in this list ("429", "500", "502", "503",
+// "504") matched any error message that happened to contain those three
+// digits — a segment URL ending seg_00500.ts, a bitrate of 500, a byte count —
+// and turned a permanent failure into an endless retry loop. The "http NNN"
+// forms are kept because that is how the download path actually writes them:
+// fmt.Errorf("HTTP %d", resp.StatusCode) in hlsdownloader and downloader, and
+// "... returned HTTP %d" in manifest.go. A bare "eof" went the same way and is
+// now checked as an error value instead, in isTransientDownloadError.
 var transientErrorMarkers = []string{
 	"context deadline exceeded", // per-segment timeout
 	"deadline exceeded",
@@ -1021,15 +1032,14 @@ var transientErrorMarkers = []string{
 	"connection reset",
 	"connection refused",
 	"broken pipe",
-	"eof",
 	"no such host",      // transient DNS
 	"temporary failure", // transient DNS
 	"tls handshake",
-	"http 429", "429", // rate limited
-	"http 500", "500",
-	"http 502", "502",
-	"http 503", "503",
-	"http 504", "504",
+	"http 429", // rate limited
+	"http 500",
+	"http 502",
+	"http 503",
+	"http 504",
 	"server misbehaving",
 }
 
@@ -1039,6 +1049,19 @@ var transientErrorMarkers = []string{
 // errors are wrapped and stringified across several layers.
 func isTransientDownloadError(err error) bool {
 	if err == nil {
+		return false
+	}
+	// A cut-off response is the commonest transient failure of the lot, and it
+	// is an error VALUE, not a phrase: matching the word "eof" in a message
+	// also matched anything else that contained those three letters.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// A cancelled run is not a retryable condition — it is the user stopping.
+	if errors.Is(err, context.Canceled) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
@@ -1303,14 +1326,20 @@ func (e *engine) downloadPoster(ctx context.Context, posterURL, outputDir string
 		return "", fmt.Errorf("poster download: HTTP %d", resp.StatusCode)
 	}
 
-	// Write to a temp file in the output directory.
-	posterPath := filepath.Join(outputDir, ".poster-cover.jpg")
-	f, err := os.Create(posterPath)
+	// A unique name, not a fixed ".poster-cover.jpg": two runs writing into the
+	// same series folder (a re-run of one season while another is going, or two
+	// jobs for the same title) shared that one path, so one run's deferred
+	// os.Remove deleted the file the other was about to hand to ffmpeg.
+	f, err := os.CreateTemp(outputDir, ".poster-cover-*.jpg")
 	if err != nil {
 		return "", fmt.Errorf("poster create file: %w", err)
 	}
+	posterPath := f.Name()
 
-	_, copyErr := io.Copy(f, resp.Body)
+	// Bounded: the poster URL comes from the scraped page, so the size on the
+	// other end is not ours to trust, and this writes into the media library.
+	// A real kino.pub poster is a few hundred KB.
+	written, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxPosterBytes+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(posterPath)
@@ -1320,6 +1349,18 @@ func (e *engine) downloadPoster(ctx context.Context, posterURL, outputDir string
 		os.Remove(posterPath)
 		return "", fmt.Errorf("poster close: %w", closeErr)
 	}
+	if written > maxPosterBytes {
+		os.Remove(posterPath)
+		return "", fmt.Errorf("poster is larger than %d bytes", maxPosterBytes)
+	}
+	if written == 0 {
+		os.Remove(posterPath)
+		return "", fmt.Errorf("poster download: empty body")
+	}
 
 	return posterPath, nil
 }
+
+// maxPosterBytes caps what downloadPoster will write. 16 MiB is far above any
+// real cover and far below anything that could fill the media disk.
+const maxPosterBytes = 16 << 20
