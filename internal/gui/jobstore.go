@@ -83,7 +83,9 @@ func (s *jobStore) save(jobs []persistedJob) error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	// 0600, like the rest of /config/kinopub: the queue names every title and
+	// every output path on the box.
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, s.path)

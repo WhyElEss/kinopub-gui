@@ -311,7 +311,6 @@ export interface RunRequest {
   noChunked: boolean;
   dryRun: boolean;
   ffmpegArgs: string;
-  ffmpegPath: string;
   userAgent: string;
   verbosity: string;
 }

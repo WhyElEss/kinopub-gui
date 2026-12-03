@@ -262,7 +262,10 @@ func (s *settingsStore) save(in Settings) (Settings, error) {
 	if err != nil {
 		return s.cur, err
 	}
-	return s.cur, os.WriteFile(s.path, data, 0o644)
+	// 0600: this file carries the kino.pub-facing settings and the output
+	// paths, and on the Pi /config lives in a volume other containers can be
+	// pointed at. Nothing but this process needs to read it.
+	return s.cur, os.WriteFile(s.path, data, 0o600)
 }
 
 // AudioSpecDTO is one exact audio-track selection rule sent by the GUI picker:
@@ -306,8 +309,11 @@ type RunRequest struct {
 	NoChunked  bool           `json:"noChunked"`
 	DryRun     bool           `json:"dryRun"`
 	FFmpegArgs string         `json:"ffmpegArgs"`
-	FFmpegPath string         `json:"ffmpegPath"`
-	UserAgent  string         `json:"userAgent"`
+	// There is deliberately no ffmpegPath here. The binary to run is the
+	// server's business, not the request's: a path from the body would turn
+	// "start a download" into "run this program", and a session is all it would
+	// take. ffmpeg is resolved from PATH (see app/kinopub.ApplyDefaults).
+	UserAgent string `json:"userAgent"`
 	Verbosity  string         `json:"verbosity"`
 }
 
@@ -358,6 +364,9 @@ func buildRunConfig(req RunRequest) (domain.RunConfig, error) {
 	var extraFFmpeg []string
 	if req.FFmpegArgs != "" {
 		extraFFmpeg = splitShellArgs(req.FFmpegArgs)
+		if err := validateFFmpegArgs(extraFFmpeg); err != nil {
+			return domain.RunConfig{}, err
+		}
 	}
 
 	dirTmpl := strings.TrimSpace(req.DirTemplate)
@@ -387,7 +396,6 @@ func buildRunConfig(req RunRequest) (domain.RunConfig, error) {
 		ProxyURL:         req.Proxy,
 		Quality:          domain.Quality(req.Quality),
 		Verbosity:        verb,
-		FFmpegPath:       req.FFmpegPath,
 		Container:        cont,
 		ForceRedownload:  req.Force,
 		SeasonSel:        seasonSel,

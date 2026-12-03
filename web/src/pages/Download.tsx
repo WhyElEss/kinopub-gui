@@ -54,7 +54,6 @@ export function DownloadPage({ onStarted, onSignIn }: { onStarted: () => void; o
     noChunked: settings.noChunked,
     dryRun: false,
     ffmpegArgs: "",
-    ffmpegPath: "",
     userAgent: "",
     verbosity: settings.verbosity,
   }));

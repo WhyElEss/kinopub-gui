@@ -274,7 +274,6 @@ export function TitleDetail({
       noChunked: settings.noChunked,
       dryRun: false,
       ffmpegArgs: "",
-      ffmpegPath: "",
       userAgent: "",
       verbosity: settings.verbosity,
       seedTitle: detail.title,

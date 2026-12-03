@@ -64,13 +64,23 @@ func buildEngineDeps(
 	}
 	stateStr := statestore.New(outputDir, logger)
 
+	// A job restored from jobs.json or a watch created before the rules below
+	// existed can still carry extra arguments we no longer accept. Running
+	// without them beats both refusing the download and trusting them, and the
+	// log says which it was.
+	extraArgs := cfg.FFmpegExtraArgs
+	if err := validateFFmpegArgs(extraArgs); err != nil {
+		logger.Warn("ignoring stored ffmpeg arguments", domain.F("error", err.Error()))
+		extraArgs = nil
+	}
+
 	dl := downloader.New(
 		makeRunFunc(),
 		proxyProv,
 		logger,
 		downloader.WithFFmpegPath(cfg.FFmpegPath),
 		downloader.WithAuth(auth),
-		downloader.WithExtraArgs(cfg.FFmpegExtraArgs),
+		downloader.WithExtraArgs(extraArgs),
 		downloader.WithNoChunked(cfg.NoChunked),
 		downloader.WithHTTPClient(httpClient),
 	)
