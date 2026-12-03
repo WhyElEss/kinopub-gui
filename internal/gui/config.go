@@ -12,6 +12,7 @@ import (
 
 	"github.com/ZioSHik/kinopub-gui/internal/app/kinopub"
 	"github.com/ZioSHik/kinopub-gui/internal/domain"
+	"github.com/ZioSHik/kinopub-gui/internal/lib/fsutil"
 	"github.com/ZioSHik/kinopub-gui/internal/services/outputlayout"
 )
 
@@ -262,10 +263,21 @@ func (s *settingsStore) save(in Settings) (Settings, error) {
 	if err != nil {
 		return s.cur, err
 	}
-	// 0600: this file carries the kino.pub-facing settings and the output
-	// paths, and on the Pi /config lives in a volume other containers can be
-	// pointed at. Nothing but this process needs to read it.
-	return s.cur, os.WriteFile(s.path, data, 0o600)
+	// Atomic, and 0600.
+	//
+	// 0600 because this file carries the kino.pub-facing settings and the
+	// output paths, and on the Pi /config lives in a volume other containers
+	// can be pointed at; the proxy URL in it can carry credentials. Nothing
+	// but this process needs to read it.
+	//
+	// Atomic for two reasons. A crash between truncate and write left an
+	// empty or half-written gui.json, and the loader treats that as "no
+	// settings" — every folder and template back to the default. And
+	// os.WriteFile does NOT change the mode of a file that already exists, so
+	// the 0600 above would have been a promise kept only on fresh installs:
+	// the file already sitting in the volume would have stayed 0644 forever.
+	// Writing a new file and renaming it over the old one fixes both.
+	return s.cur, fsutil.AtomicWrite(s.path, data, 0o600)
 }
 
 // AudioSpecDTO is one exact audio-track selection rule sent by the GUI picker:

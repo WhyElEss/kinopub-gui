@@ -32,6 +32,29 @@ func TestConfigFilesAreOwnerOnly(t *testing.T) {
 	}
 	w.upsert(watch)
 
+	// An existing file must be tightened too. os.WriteFile leaves the mode of a
+	// file that is already there alone, so a 0644 gui.json in the config volume
+	// would have stayed 0644 on every install that had ever run — the three
+	// writers go through a fresh file and a rename.
+	for _, name := range []string{"gui.json", "jobs.json", "watchlist.json"} {
+		if err := os.Chmod(filepath.Join(dir, "kinopub", name), 0o644); err != nil {
+			t.Fatalf("chmod %s: %v", name, err)
+		}
+	}
+	if _, err := newSettingsStore().save(defaultSettings()); err != nil {
+		t.Fatalf("settings re-save: %v", err)
+	}
+	if err := newJobStore().save([]persistedJob{{ID: "j2"}}); err != nil {
+		t.Fatalf("jobs re-save: %v", err)
+	}
+	w2 := newWatchList()
+	watch2, err := watchFromRequest(domain.RunConfig{InputURL: "https://kino.pub/item/view/2"},
+		[]int{1}, "Another", "")
+	if err != nil {
+		t.Fatalf("watchFromRequest: %v", err)
+	}
+	w2.upsert(watch2)
+
 	for _, name := range []string{"gui.json", "jobs.json", "watchlist.json"} {
 		path := filepath.Join(dir, "kinopub", name)
 		st, err := os.Stat(path)
